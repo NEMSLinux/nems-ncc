@@ -1,0 +1,29 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        # Stop and disable daemon before files are deleted
+        if command -v systemctl >/dev/null 2>&1; then
+            if systemctl is-active --quiet nems-ncc.service 2>/dev/null; then
+                echo "Stopping NEMS Central Command background daemon..."
+                systemctl stop nems-ncc.service || true
+            fi
+
+            if systemctl is-enabled --quiet nems-ncc.service 2>/dev/null; then
+                echo "Disabling NEMS Central Command background daemon..."
+                systemctl disable nems-ncc.service || true
+            fi
+        fi
+        ;;
+
+    upgrade|failed-upgrade)
+        ;;
+
+    *)
+        echo "prerm called with unknown argument \`$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

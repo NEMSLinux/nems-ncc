@@ -1,0 +1,52 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    purge)
+        echo "Purging NEMS Central Command runtime files and databases..."
+
+        # Explicit existence checks before removal
+        if [ -d /usr/local/share/nems/ncc ]; then
+            rm -rf /usr/local/share/nems/ncc
+        fi
+
+        if [ -d /var/www/html/ncc ]; then
+            rm -rf /var/www/html/ncc
+        fi
+
+        if [ -f /tmp/nems-ai.lock ]; then
+            rm -f /tmp/nems-ai.lock
+        fi
+
+        if [ -f /tmp/nems-ncc.lock ]; then
+            rm -f /tmp/nems-ncc.lock
+        fi
+
+        if [ -f /etc/systemd/system/nems-ncc.service ]; then
+            rm -f /etc/systemd/system/nems-ncc.service
+        fi
+
+        # Reload systemd and clear failed unit states
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+            systemctl reset-failed || true
+        fi
+        ;;
+
+    remove)
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+            systemctl reset-failed || true
+        fi
+        ;;
+
+    upgrade|failed-upgrade|abort-install|abort-upgrade)
+        ;;
+
+    *)
+        echo "postrm called with unknown argument \`$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

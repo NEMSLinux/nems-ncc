@@ -1,0 +1,12 @@
+Package: nems-ncc
+Essential: no
+Priority: important
+Section: main
+Maintainer: NEMS Linux <nems@category5.tv>
+Architecture: all
+Provides: nems-ncc
+Version: 1.8.043
+Replaces: nems-www
+Suggests: nems-ai
+Depends: php-cli, php-curl, php-sqlite3, sqlite3, systemd, procps
+Description: Real-Time Enterprise Infrastructure Health Dashboard for NEMS Linux.

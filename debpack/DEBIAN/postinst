@@ -1,0 +1,35 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        # Ensure runtime directory exists with correct permissions
+        if [ ! -d /usr/local/share/nems/ncc ]; then
+            mkdir -p /usr/local/share/nems/ncc
+        fi
+        chown -R www-data:www-data /usr/local/share/nems/ncc
+        chmod 0775 /usr/local/share/nems/ncc
+
+        if [ -f /usr/local/share/nems/ncc/ncc_history.db ]; then
+            chown www-data:www-data /usr/local/share/nems/ncc/ncc_history.db
+            chmod 0664 /usr/local/share/nems/ncc/ncc_history.db
+        fi
+
+        # Reload systemd and start service
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+            systemctl enable nems-ncc.service || true
+            systemctl restart nems-ncc.service || true
+        fi
+        ;;
+
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+
+    *)
+        echo "postinst called with unknown argument \`$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0
