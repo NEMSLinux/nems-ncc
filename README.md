@@ -21,7 +21,7 @@ NEMS Central Command is the enterprise-grade, high-density real-time tactical da
 ### ⚡ Autonomous Telemetry & Server Daemon
 
 * **24/7 Background Daemon (`nems-ncc.service`):** Operates continuously via `systemd` to log metrics, track SLA trends, and log host state history—even when no browser windows are open.
-* **Centralized SQLite Persistence:** Metrics and telemetry are saved to `/usr/local/share/nems/ncc/ncc_history.db`, ensuring statistics are synchronized across all devices, sessions, and reboots.
+* **Centralized SQLite Persistence:** Metrics and telemetry are saved to `/usr/local/share/nems/database/ncc_history.db`, ensuring statistics are synchronized across all devices, sessions, and reboots.
 * **Edge-Triggered Heartbeat Monitoring:** The daemon writes an active heartbeat to SQLite on every loop. If the daemon stops or goes offline for >60 seconds, open dashboards visually display an animated `⚠️ DAEMON OFFLINE (STALE DATA)` badge and fire an edge-triggered voice/audio warning, followed by a recovery announcement once restored.
 * **Concurrency & Lock Mitigation:** Configured with SQLite Write-Ahead Logging (`WAL`) mode, a 10,000ms `busy_timeout`, and strict database handle lifecycle management. The daemon closes database handles prior to cURL and AI requests to prevent lock contention.
 * **Intelligent Flap Suppression:** Includes internal 500ms retries and failure thresholds for NEMS API calls, absorbing Nagios service restarts and reloads without generating log noise.

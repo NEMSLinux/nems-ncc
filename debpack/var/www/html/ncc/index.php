@@ -1,6 +1,6 @@
 <?php
 // INTERNAL API INTERCEPTOR FOR REAL-TIME LOAD & CENTRAL SQLITE HISTORY
-$db_file = '/usr/local/share/nems/ncc/ncc_history.db';
+$db_file = '/usr/local/share/nems/database/ncc_history.db';
 
 function getHistoryDb() {
     global $db_file;
@@ -16,11 +16,39 @@ function getHistoryDb() {
     }
 }
 
+// HELPER: RENDER & SANITIZE WALLPAPER OUTPUT
+function getWallpaperOutput() {
+    $wallpaper_file = '/var/www/html/inc/wallpaper.php';
+    if (!file_exists($wallpaper_file)) return '';
+    ob_start();
+    require $wallpaper_file;
+    $html = trim((string)ob_get_clean());
+    // Sanitize trailing '#' in radial-gradient if Case 9 daily color has missing HSV values
+    $html = str_replace(',#)', ',#000000)', $html);
+    return $html;
+}
+
+// ENDPOINT: DYNAMIC WALLPAPER HASH & CONTENT SYNC
+if (isset($_GET['getwallpaper'])) {
+    header('Content-Type: application/json');
+    $html = getWallpaperOutput();
+    echo json_encode([
+        'hash' => md5($html),
+        'html' => $html
+    ]);
+    exit;
+}
+
 if (isset($_GET['getload'])) {
     header('Content-Type: application/json');
     $cores = (int)shell_exec('nproc');
     if ($cores < 1) $cores = 1;
-    echo json_encode(['load' => sys_getloadavg(), 'cores' => $cores]);
+    $updating = (int)trim((string)@shell_exec('/usr/local/bin/nems-info update 2>/dev/null'));
+    echo json_encode([
+        'load' => sys_getloadavg(),
+        'cores' => $cores,
+        'updating' => $updating
+    ]);
     exit;
 }
 
@@ -133,13 +161,17 @@ if (file_exists($phonetics_file)) {
         if (count($parts) === 2) $phonetics_map[trim($parts[0])] = trim($parts[1]);
     }
 }
+
+// RENDER INITIAL WALLPAPER STATE
+$initial_wallpaper_html = getWallpaperOutput();
+$initial_wallpaper_hash = md5($initial_wallpaper_html);
 ?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <title>NEMS Central Command</title>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="./js/chart.min.js"></script>
   <style>
     :root {
       --bg: #050811;
@@ -164,7 +196,7 @@ if (file_exists($phonetics_file)) {
       font-family: var(--font);
       display: flex;
       flex-direction: column;
-      transition: cursor 0.2s ease;
+      transition: cursor 0.2s ease, background 0.8s ease;
       user-select: none;
       -webkit-user-select: none;
       -moz-user-select: none;
@@ -191,6 +223,23 @@ if (file_exists($phonetics_file)) {
     .lost-title { font-size: 2.2rem; font-weight: bold; color: var(--crit); letter-spacing: 4px; text-shadow: 0 0 20px var(--crit); margin-bottom: 8px; }
     .lost-sub { font-size: 0.85rem; color: #8a9bb0; letter-spacing: 2px; }
 
+    .lost-update-badge {
+      display: none;
+      margin-top: 16px;
+      font-size: 0.82rem;
+      color: var(--warn);
+      letter-spacing: 1.5px;
+      font-weight: bold;
+      background: rgba(255, 170, 0, 0.15);
+      border: 1px solid var(--warn);
+      padding: 10px 18px;
+      border-radius: 4px;
+      text-align: center;
+      box-shadow: 0 0 15px rgba(255, 170, 0, 0.2);
+      animation: pulseUpdate 2s infinite ease-in-out;
+    }
+    @keyframes pulseUpdate { 0%, 100% { opacity: 1; } 50% { opacity: 0.6; } }
+
     #fireworks-canvas { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; pointer-events: none; z-index: 9998; }
 
     header {
@@ -206,7 +255,7 @@ if (file_exists($phonetics_file)) {
     }
     .title-box h1 { font-size: 1.35rem; letter-spacing: 3px; color: var(--theme-color); text-shadow: 0 0 12px var(--theme-color); transition: color 0.8s ease, text-shadow 0.8s ease; }
     .title-box span { font-size: 0.65rem; color: #8a9bb0; letter-spacing: 1.5px; }
-    
+
     .stale-badge {
       font-size: 0.72rem;
       font-weight: bold;
@@ -494,7 +543,6 @@ if (file_exists($phonetics_file)) {
       border-top: 1px dashed rgba(0, 240, 255, 0.2);
     }
 
-    /* MINORITY REPORT STYLE SCI-FI MODAL WINDOW */
     #host-modal-overlay {
       display: none;
       position: fixed;
@@ -667,6 +715,9 @@ if (file_exists($phonetics_file)) {
   <div id="connection-lost-overlay">
     <div class="lost-title">⚡ LOST CONNECTION</div>
     <div class="lost-sub">NEMS SERVER IS NOT RESPONDING - AWAITING CONNECTION...</div>
+    <div id="lost-update-badge" class="lost-update-badge">
+      ⚙ NEMS UPDATE IN PROGRESS &mdash; PLEASE STAND BY WHILE SYSTEM UPDATES APPLY
+    </div>
   </div>
 
   <canvas id="fireworks-canvas"></canvas>
@@ -786,7 +837,7 @@ if (file_exists($phonetics_file)) {
   </div>
 
   <script>
-    // AUTOMATIC 4:00 AM DAILY RELOAD (Package Update Sync)
+    // RESILIENT 4:00 AM DAILY RELOAD (WITH NETWORK & SERVER PRE-FLIGHT VERIFICATION)
     function schedule4AMReload() {
       const now = new Date();
       const next4AM = new Date();
@@ -795,9 +846,44 @@ if (file_exists($phonetics_file)) {
         next4AM.setDate(next4AM.getDate() + 1);
       }
       const msUntil4AM = next4AM.getTime() - now.getTime();
-      setTimeout(() => {
-        window.location.reload();
-      }, msUntil4AM);
+      setTimeout(attemptSafeReload, msUntil4AM);
+    }
+
+    async function attemptSafeReload() {
+      if (isNemsUpdating) {
+        console.log('[4AM Reload] NEMS upgrade in progress. Postponing reload for 60 seconds...');
+        setTimeout(attemptSafeReload, 60000);
+        return;
+      }
+
+      if (typeof navigator.onLine !== 'undefined' && !navigator.onLine) {
+        console.warn('[4AM Reload] Network adapter offline. Postponing reload for 60 seconds...');
+        setTimeout(attemptSafeReload, 60000);
+        return;
+      }
+
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 8000);
+        const probeUrl = window.location.pathname + (window.location.search ? window.location.search + '&' : '?') + '_probe=' + Date.now();
+
+        const response = await fetch(probeUrl, {
+          method: 'GET',
+          cache: 'no-store',
+          headers: { 'Cache-Control': 'no-cache, no-store' },
+          signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+
+        if (response.ok) {
+          window.location.reload();
+          return;
+        }
+      } catch (err) {
+        console.warn('[4AM Reload] Server unreachable or network down. Postponing reload:', err);
+      }
+
+      setTimeout(attemptSafeReload, 60000);
     }
     schedule4AMReload();
 
@@ -808,6 +894,9 @@ if (file_exists($phonetics_file)) {
     let isFirstNotificationSync = true;
     let wasDaemonStale = false;
     let wasConnectionLost = false;
+
+    let isNemsUpdating = false;
+    let wasNemsUpdating = null;
 
     let nccClientId = sessionStorage.getItem('ncc_client_id');
     if (!nccClientId) {
@@ -980,8 +1069,8 @@ if (file_exists($phonetics_file)) {
       if (flares.length >= MAX_FLARES) return;
 
       const isHorizontal = Math.random() > 0.5;
-      const numLines = isHorizontal 
-        ? Math.floor(bgCanvas.height / GRID_SIZE) 
+      const numLines = isHorizontal
+        ? Math.floor(bgCanvas.height / GRID_SIZE)
         : Math.floor(bgCanvas.width / GRID_SIZE);
 
       if (numLines <= 0) return;
@@ -1078,21 +1167,18 @@ if (file_exists($phonetics_file)) {
       const g = Math.round(currentGridRgb[1]);
       const b = Math.round(currentGridRgb[2]);
 
-      // 1. Draw Background Grid Lines
-      bgCtx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${Math.max(0.02, pulseAlpha).toFixed(3)})`;
+      bgCtx.strokeStyle = `rgba(${r},${g}, ${b},${Math.max(0.02, pulseAlpha).toFixed(3)})`;
       bgCtx.lineWidth = 1;
 
       for (let x = 0; x <= bgCanvas.width; x += GRID_SIZE) { bgCtx.beginPath(); bgCtx.moveTo(x, 0); bgCtx.lineTo(x, bgCanvas.height); bgCtx.stroke(); }
       for (let y = 0; y <= bgCanvas.height; y += GRID_SIZE) { bgCtx.beginPath(); bgCtx.moveTo(0, y); bgCtx.lineTo(bgCanvas.width, y); bgCtx.stroke(); }
 
-      // 2. Spawn Flares
       spawnCooldown--;
       if (flares.length < MAX_FLARES && spawnCooldown <= 0) {
         createFlare();
         spawnCooldown = Math.floor(Math.random() * 90 + 60);
       }
 
-      // 3. Move Flares & Check Collision Intersections
       const intersections = {};
 
       for (let i = flares.length - 1; i >= 0; i--) {
@@ -1151,7 +1237,6 @@ if (file_exists($phonetics_file)) {
         }
       }
 
-      // 4. Render Subtle Sci-Fi Flares
       bgCtx.save();
       for (let i = 0; i < flares.length; i++) {
         const f = flares[i];
@@ -1159,13 +1244,13 @@ if (file_exists($phonetics_file)) {
         const tailY = f.y - (f.vy ? Math.sign(f.vy) * f.length : 0);
 
         const grad = bgCtx.createLinearGradient(tailX, tailY, f.x, f.y);
-        grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, 0)`);
-        grad.addColorStop(0.7, `rgba(${r}, ${g}, ${b}, ${(f.maxAlpha * 0.5).toFixed(2)})`);
+        grad.addColorStop(0, `rgba(${r}, ${g},${b}, 0)`);
+        grad.addColorStop(0.7, `rgba(${r},${g}, ${b},${(f.maxAlpha * 0.5).toFixed(2)})`);
         grad.addColorStop(1, `rgba(220, 245, 255, ${f.maxAlpha.toFixed(2)})`);
 
         bgCtx.strokeStyle = grad;
         bgCtx.lineWidth = 1.5;
-        bgCtx.shadowColor = `rgb(${r}, ${g}, ${b})`;
+        bgCtx.shadowColor = `rgb(${r}, ${g},${b})`;
         bgCtx.shadowBlur = 6;
 
         bgCtx.beginPath();
@@ -1180,7 +1265,6 @@ if (file_exists($phonetics_file)) {
       }
       bgCtx.restore();
 
-      // 5. Render Micro Discharge Impacts
       bgCtx.save();
       for (let i = impacts.length - 1; i >= 0; i--) {
         const imp = impacts[i];
@@ -1192,9 +1276,9 @@ if (file_exists($phonetics_file)) {
           continue;
         }
 
-        bgCtx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${imp.alpha.toFixed(2)})`;
+        bgCtx.strokeStyle = `rgba(${r},${g}, ${b},${imp.alpha.toFixed(2)})`;
         bgCtx.lineWidth = 1.2;
-        bgCtx.shadowColor = `rgb(${r}, ${g}, ${b})`;
+        bgCtx.shadowColor = `rgb(${r}, ${g},${b})`;
         bgCtx.shadowBlur = 6;
 
         bgCtx.beginPath();
@@ -1212,7 +1296,7 @@ if (file_exists($phonetics_file)) {
             continue;
           }
 
-          bgCtx.fillStyle = `rgba(${r}, ${g}, ${b}, ${(p.life * imp.alpha).toFixed(2)})`;
+          bgCtx.fillStyle = `rgba(${r},${g}, ${b},${(p.life * imp.alpha).toFixed(2)})`;
           bgCtx.beginPath();
           bgCtx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
           bgCtx.fill();
@@ -1234,7 +1318,7 @@ if (file_exists($phonetics_file)) {
       if (tv24hSetting === 2) {
         const ampm = hours >= 12 ? 'PM' : 'AM';
         hours = hours % 12 || 12;
-        return `${hours}:${minutes}${secStr} ${ampm}`;
+        return `${hours}:${minutes}${secStr}${ampm}`;
       }
       hours = hours % 12 || 12;
       return `${hours}:${minutes}${secStr}`;
@@ -1484,7 +1568,7 @@ if (file_exists($phonetics_file)) {
             sClass = 'unk'; sBadge = '? UNKNOWN';
           }
 
-          const pluginOut = isHostDown 
+          const pluginOut = isHostDown
             ? `Check suspended (Last recorded output: ${s.plugin_output || 'N/A'})`
             : (s.plugin_output || 'No check output returned.');
 
@@ -1640,15 +1724,28 @@ if (file_exists($phonetics_file)) {
         const timeoutId = setTimeout(() => controller.abort(), 8000);
 
         const [hostsRes, svcsRes, commentsRes, loadRes] = await Promise.all([
-          fetch('/nems-api/hosts?Columns=name,alias,state,address,plugin_output,last_state_change,acknowledged', { signal: controller.signal }).then(r => r.json()),
-          fetch('/nems-api/services?Columns=host_name,description,state,plugin_output,perf_data,last_state_change,acknowledged,check_command', { signal: controller.signal }).then(r => r.json()),
-          fetch('/nems-api/comments?Columns=host_name,service_description,author,comment,entry_type', { signal: controller.signal }).then(r => r.json()).catch(() => ({ success: false })),
-          fetch('?getload=1', { signal: controller.signal }).then(r => r.json()).catch(() => ({ load: [0,0,0], cores: 1 }))
+          fetch('/api/hosts?Columns=name,alias,state,address,plugin_output,last_state_change,acknowledged', { signal: controller.signal }).then(r => r.json()),
+          fetch('/api/services?Columns=host_name,description,state,plugin_output,perf_data,last_state_change,acknowledged,check_command', { signal: controller.signal }).then(r => r.json()),
+          fetch('/api/comments?Columns=host_name,service_description,author,comment,entry_type', { signal: controller.signal }).then(r => r.json()).catch(() => ({ success: false })),
+          fetch('?getload=1', { signal: controller.signal }).then(r => r.json()).catch(() => ({ load: [0,0,0], cores: 1, updating: 0 }))
         ]);
 
         clearTimeout(timeoutId);
 
         if (!hostsRes.success || !svcsRes.success) throw new Error("API Failure");
+
+        const isUpdatingNow = !!(loadRes && loadRes.updating === 1);
+        if (wasNemsUpdating !== null) {
+          if (isUpdatingNow && !wasNemsUpdating) {
+            playTacticalSound('alert');
+            enqueueSpeech("NEMS Update has begun.", null, false, 'warn', '[SYSTEM ALERT]');
+          } else if (!isUpdatingNow && wasNemsUpdating) {
+            playTacticalSound('recovery');
+            enqueueSpeech("NEMS Update has completed.", null, false, 'ok', '[SYSTEM ALERT]');
+          }
+        }
+        wasNemsUpdating = isUpdatingNow;
+        isNemsUpdating = isUpdatingNow;
 
         if (wasConnectionLost) {
           playTacticalSound('recovery');
@@ -1658,6 +1755,7 @@ if (file_exists($phonetics_file)) {
 
         consecutiveFailures = 0;
         document.getElementById('connection-lost-overlay').classList.remove('active');
+        document.getElementById('lost-update-badge').style.display = 'none';
 
         const hosts = hostsRes.content || [];
         const services = svcsRes.content || [];
@@ -1681,7 +1779,7 @@ if (file_exists($phonetics_file)) {
           });
 
           let compositeState = 'ok', statusText = '● ONLINE';
-          
+
           if (h.state !== 0) {
             if (parseInt(h.acknowledged) === 1) {
               compositeState = 'ack'; statusText = '✔ ACKNOWLEDGED';
@@ -1729,7 +1827,7 @@ if (file_exists($phonetics_file)) {
           const serverHist = await fetch('?gethistory=1').then(r => r.json()).catch(() => null);
           if (serverHist && serverHist.success) {
             if (serverHist.host_history) serverHostHistoryMap = serverHist.host_history;
-            
+
             const staleBadge = document.getElementById('daemon-stale-badge');
             const isStaleNow = !!serverHist.daemon_stale;
 
@@ -1752,7 +1850,7 @@ if (file_exists($phonetics_file)) {
 
             if (serverHist.sla_history && serverHist.sla_history.length > 0) {
               const activeColor = getHealthThresholdColor(overallSla);
-              
+
               let fillBg = 'rgba(0, 240, 255, 0.12)';
               if (overallSla < 75) fillBg = 'rgba(255, 0, 85, 0.15)';
               else if (overallSla < 90) fillBg = 'rgba(255, 170, 0, 0.15)';
@@ -1773,7 +1871,6 @@ if (file_exists($phonetics_file)) {
         renderSciFiGauge('gauge-host', hosts.length > 0 ? Math.round((hUp / hosts.length) * 100) : 100);
         renderSciFiGauge('gauge-svc', services.length > 0 ? Math.round((sOk / services.length) * 100) : 100);
 
-        // LIVE REAL-TIME REFRESH FOR ACTIVE TELEMETRY MODAL WINDOW
         if (activeModalHostName && document.getElementById('host-modal-overlay').classList.contains('active')) {
           renderModalTelemetryContent(activeModalHostName);
         }
@@ -1812,7 +1909,6 @@ if (file_exists($phonetics_file)) {
           await syncServerNotifications(false);
         }
 
-        // SMART TELEMETRY DYNAMIC COMMAND PARSER
         const load1 = parseFloat(loadRes.load[0] || 0);
         const load15 = parseFloat(loadRes.load[2] || 0);
         const cores = loadRes.cores || 1;
@@ -1838,7 +1934,6 @@ if (file_exists($phonetics_file)) {
             </div>
           </div>`;
 
-        // 1. Internet Speed Test
         const speedSvc = services.find(s => s.state !== 3 && s.check_command && s.check_command.startsWith('check_internet_speed'));
         if (speedSvc) {
           const pingMatch = speedSvc.plugin_output ? speedSvc.plugin_output.match(/Ping\s*=\s*([\d.]+)/i) : null;
@@ -1865,11 +1960,10 @@ if (file_exists($phonetics_file)) {
             </div>`;
         }
 
-        // 2. Ambient Climate Amalgamated Card
         const tempSvc = services.find(s => s.state !== 3 && s.check_command && (
-          s.check_command.startsWith('check_temper_temp') || 
-          s.check_command.startsWith('check_cpu_temp') || 
-          s.check_command.startsWith('check_raspberry_temp')
+          s.check_command.startsWith('check_temper_temp') ||
+          s.check_command.startsWith('check_cpu_temp') ||
+          (s.check_raspberry_temp && s.check_command.startsWith('check_raspberry_temp'))
         ));
         const humSvc = services.find(s => s.state !== 3 && s.check_command && s.check_command.startsWith('check_temper_hum'));
 
@@ -1960,7 +2054,7 @@ if (file_exists($phonetics_file)) {
             return {
               rawHostName: s.host_name,
               alias: displayHost,
-              checkName: s.description,
+              checkName: 'HOST DOWN',
               stateClass: isAck ? 'ack' : (s.state === 1 ? 'warn' : 'crit'),
               isAck: isAck,
               ackAuthor: cm.author,
@@ -1973,14 +2067,14 @@ if (file_exists($phonetics_file)) {
 
         document.getElementById('inc-count').innerText = incidents.length;
         const incList = document.getElementById('incident-list');
-        incList.innerHTML = incidents.length === 0 
+        incList.innerHTML = incidents.length === 0
           ? `<div style="text-align: center; color: var(--green); margin-top: 40px; font-size: 0.85rem;">✓ ALL SYSTEMS OPERATIONAL</div>`
           : incidents.map(i => {
-              const timerBadge = i.isAck 
-                ? `<span class="incident-timer">✔ ACKNOWLEDGED</span>` 
+              const timerBadge = i.isAck
+                ? `<span class="incident-timer">✔ ACKNOWLEDGED</span>`
                 : `<span class="incident-timer">${formatElapsed(i.ts)}</span>`;
-              const memoLine = (i.isAck && i.ackMemo) 
-                ? `<div class="incident-memo">💬 "${i.ackMemo}" &ndash; ${i.ackAuthor}</div>` 
+              const memoLine = (i.isAck && i.ackMemo)
+                ? `<div class="incident-memo">💬 "${i.ackMemo}" &ndash; ${i.ackAuthor}</div>`
                 : '';
               return `<div class="incident-item ${i.stateClass}" onclick="openHostModal('${i.rawHostName}')"><div class="incident-top-line"><span class="incident-check">${i.checkName}</span>${timerBadge}</div><div class="incident-host">${i.alias}</div><div class="incident-msg">${i.msg}</div>${memoLine}</div>`;
             }).join('');
@@ -1988,11 +2082,20 @@ if (file_exists($phonetics_file)) {
       } catch (e) {
         consecutiveFailures++;
         if (consecutiveFailures >= 2) {
-          document.getElementById('connection-lost-overlay').classList.add('active');
+          const overlay = document.getElementById('connection-lost-overlay');
+          const badge = document.getElementById('lost-update-badge');
+
+          if (badge) {
+            badge.style.display = isNemsUpdating ? 'inline-block' : 'none';
+          }
+          overlay.classList.add('active');
 
           if (!wasConnectionLost) {
             playTacticalSound('klaxon');
-            enqueueSpeech("Warning: Lost connection to NEMS server.", null, false, 'crit', '[SYSTEM ALERT]');
+            const alertText = isNemsUpdating
+              ? "Warning: Lost connection to NEMS server. A NEMS update is currently in progress."
+              : "Warning: Lost connection to NEMS server.";
+            enqueueSpeech(alertText, null, false, 'crit', '[SYSTEM ALERT]');
             wasConnectionLost = true;
           }
         }
@@ -2001,6 +2104,42 @@ if (file_exists($phonetics_file)) {
 
     fetchNemsData();
     setInterval(fetchNemsData, 5000);
+
+    // DYNAMIC WALLPAPER SYNC (MD5 Hash Diff Engine)
+    let lastWallpaperHash = <?php echo json_encode($initial_wallpaper_hash); ?>;
+
+    function reloadWallpaper() {
+      $.getJSON('?getwallpaper=1&_t=' + Date.now(), function(data) {
+        if (!data || !data.hash) return;
+        if (data.hash === lastWallpaperHash) return; // Unchanged
+
+        lastWallpaperHash = data.hash;
+
+        // Teardown any active Backstretch instance and graphics
+        if (window.jQuery && $.fn.backstretch) {
+          try { $('body').backstretch('destroy'); } catch (e) {}
+        }
+        $('.backstretch').remove();
+
+        // Clear any inline background-image on body
+        $('body').css('background-image', '');
+
+        // Atomically replace the wallpaper container content
+        // (Applies new styles and executes any scripts inside without flex layout disruption)
+        $('#nems-wallpaper-container').html(data.html);
+      });
+    }
+
+    // Check for user wallpaper changes every 30 seconds
+    setInterval(reloadWallpaper, 30 * 1000);
   </script>
+
+  <script src="/js/jquery.min.js"></script>
+  <script src="/js/jquery.backstretch.min.js"></script>
+
+  <!-- ISOLATED WALLPAPER CONTAINER (Zero-pixel flow prevents layout displacement) -->
+  <div id="nems-wallpaper-container" style="display:none;">
+    <?php echo $initial_wallpaper_html; ?>
+  </div>
 </body>
 </html>

@@ -1,0 +1,11 @@
+#!/bin/bash
+
+cd debpack/var/www/html/ncc/digest/
+composer require dompdf/dompdf --optimize-autoloader
+
+echo ""
+echo ""
+
+echo "If any errors make sure apt-get install -y php-xml php-dom"
+echo "and then..."
+echo "rm -rf debpack/var/www/html/ncc/digest/vendor debpack/var/www/html/ncc/digest/composer.lock debpack/var/www/html/ncc/digest/composer.json"

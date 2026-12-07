@@ -4,6 +4,9 @@
 set_time_limit(0);
 ignore_user_abort(true);
 
+// Ensure all date/time calculations use the system local timezone
+date_default_timezone_set(date_default_timezone_get());
+
 // Disable PHP output buffering so systemd & nems-ncc-monitor get logs instantly
 ob_implicit_flush(true);
 while (ob_get_level()) ob_end_clean();
@@ -15,7 +18,8 @@ if (!is_dir($ncc_dir)) {
     @chgrp($ncc_dir, 'www-data');
 }
 
-$db_path = $ncc_dir . '/ncc_history.db';
+$db_dir = '/usr/local/share/nems/database/';
+$db_path = $db_dir . '/ncc_history.db';
 $ollama_url = 'http://127.0.0.1:11434/api/generate';
 $global_db = null;
 
@@ -58,9 +62,14 @@ function getDb() {
     try {
         $global_db = new PDO('sqlite:' . $db_path);
         $global_db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        
+        // High-performance WAL Pragmas
         $global_db->exec("PRAGMA journal_mode = WAL;");
-        $global_db->exec("PRAGMA busy_timeout = 5000;");
+        $global_db->exec("PRAGMA synchronous = NORMAL;");
+        $global_db->exec("PRAGMA busy_timeout = 10000;");
+        $global_db->exec("PRAGMA temp_store = MEMORY;");
 
+        // Live Dashboard Tables (Rolling Windows)
         $global_db->exec("CREATE TABLE IF NOT EXISTS sla_snapshots (bucket_time INTEGER PRIMARY KEY, sla_value INTEGER)");
         $global_db->exec("CREATE TABLE IF NOT EXISTS host_snapshots (bucket_time INTEGER, host_name TEXT, state_code INTEGER, PRIMARY KEY (bucket_time, host_name))");
         $global_db->exec("CREATE TABLE IF NOT EXISTS notification_feed (
@@ -83,6 +92,28 @@ function getDb() {
             last_heartbeat INTEGER
         )");
 
+        // Long-term Enterprise Compliance Ledger & Monthly Digest Tables
+        $global_db->exec("CREATE TABLE IF NOT EXISTS event_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp INTEGER,
+            event_type TEXT,
+            host_name TEXT,
+            service_description TEXT,
+            state_code INTEGER,
+            plugin_output TEXT,
+            author TEXT,
+            memo TEXT
+        )");
+
+        $global_db->exec("CREATE TABLE IF NOT EXISTS daily_rollups (
+            date_stamp TEXT PRIMARY KEY,
+            sla_average INTEGER,
+            total_incidents INTEGER,
+            total_downtime_sec INTEGER,
+            total_acks INTEGER,
+            mttr_sec INTEGER
+        )");
+
         if (file_exists($db_path)) {
             @chown($db_path, 'www-data');
             @chgrp($db_path, 'www-data');
@@ -96,18 +127,100 @@ function getDb() {
     }
 }
 
-function writeNotification($eventKey, $sender, $displayText, $speechText, $stateClass, $isAi) {
-    $db = getDb();
-    if ($db) {
+/**
+ * Resilient Database Write Wrapper with Exponential Backoff
+ */
+function executeDbWrite(callable $callback, $maxRetries = 5) {
+    global $global_db;
+    for ($attempt = 1; $attempt <= $maxRetries; $attempt++) {
+        $db = getDb();
+        if (!$db) {
+            usleep(100000 * $attempt);
+            continue;
+        }
         try {
-            $stmt = $db->prepare("INSERT INTO notification_feed (timestamp, event_key, sender, display_text, speech_text, state_class, is_ai) VALUES (?, ?, ?, ?, ?, ?, ?)");
-            $stmt->execute([time(), $eventKey, $sender, $displayText, $speechText, $stateClass, $isAi]);
-            $stmt = null;
-            ncc_log("System Notification Sent -> [{$sender}] {$displayText}");
-        } catch (Exception $e) {
-            ncc_log("Failed to write notification: " . $e->getMessage(), "\e[31m");
+            return $callback($db);
+        } catch (PDOException $e) {
+            if (str_contains($e->getMessage(), 'database is locked') || str_contains($e->getMessage(), 'BUSY')) {
+                usleep(100000 * $attempt); // Sleep 100ms, 200ms, 300ms...
+                if ($attempt === $maxRetries) {
+                    ncc_log("Database write failed after {$maxRetries} retries: " . $e->getMessage(), "\e[31m");
+                    $global_db = null; // Force PDO reconnection on next attempt
+                }
+            } else {
+                ncc_log("Database write exception: " . $e->getMessage(), "\e[31m");
+                break;
+            }
         }
     }
+    return false;
+}
+
+function writeNotification($eventKey, $sender, $displayText, $speechText, $stateClass, $isAi) {
+    executeDbWrite(function($db) use ($eventKey, $sender, $displayText, $speechText, $stateClass, $isAi) {
+        $stmt = $db->prepare("INSERT INTO notification_feed (timestamp, event_key, sender, display_text, speech_text, state_class, is_ai) VALUES (?, ?, ?, ?, ?, ?, ?)");
+        $stmt->execute([time(), $eventKey, $sender, $displayText, $speechText, $stateClass, $isAi]);
+        ncc_log("System Notification Sent -> [{$sender}] {$displayText}");
+    });
+}
+
+function logLedgerEvent($type, $host, $svc, $stateCode, $output, $author = null, $memo = null) {
+    executeDbWrite(function($db) use ($type, $host, $svc, $stateCode, $output, $author, $memo) {
+        $stmt = $db->prepare("INSERT INTO event_ledger (timestamp, event_type, host_name, service_description, state_code, plugin_output, author, memo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+        $stmt->execute([time(), $type, $host, $svc, (int)$stateCode, $output, $author, $memo]);
+    });
+}
+
+function performDailyRollup($targetDate) {
+    executeDbWrite(function($db) use ($targetDate) {
+        $startTime = strtotime($targetDate . ' 00:00:00');
+        $endTime = strtotime($targetDate . ' 23:59:59');
+
+        // 1. Calculate Average SLA %
+        $stmtSla = $db->prepare("SELECT AVG(sla_value) FROM sla_snapshots WHERE bucket_time >= ? AND bucket_time <= ?");
+        $stmtSla->execute([$startTime, $endTime]);
+        $avgSla = round((float)($stmtSla->fetchColumn() ?: 100));
+
+        // 2. Incident & Acknowledgement Counts
+        $stmtInc = $db->prepare("SELECT COUNT(*) FROM event_ledger WHERE event_type = 'INCIDENT' AND timestamp >= ? AND timestamp <= ?");
+        $stmtInc->execute([$startTime, $endTime]);
+        $incCount = (int)$stmtInc->fetchColumn();
+
+        $stmtAck = $db->prepare("SELECT COUNT(*) FROM event_ledger WHERE event_type = 'ACK' AND timestamp >= ? AND timestamp <= ?");
+        $stmtAck->execute([$startTime, $endTime]);
+        $ackCount = (int)$stmtAck->fetchColumn();
+
+        // 3. Estimate Total Downtime & MTTR
+        $stmtEvents = $db->prepare("SELECT event_type, host_name, service_description, timestamp FROM event_ledger WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC");
+        $stmtEvents->execute([$startTime, $endTime]);
+        $events = $stmtEvents->fetchAll(PDO::FETCH_ASSOC);
+
+        $activeFailures = [];
+        $totalDowntimeSec = 0;
+        $resolvedCount = 0;
+        $totalResolutionTimeSec = 0;
+
+        foreach ($events as $ev) {
+            $key = $ev['host_name'] . '_' . ($ev['service_description'] ?: 'HOST');
+            if ($ev['event_type'] === 'INCIDENT') {
+                $activeFailures[$key] = (int)$ev['timestamp'];
+            } elseif ($ev['event_type'] === 'RECOVERY' && isset($activeFailures[$key])) {
+                $duration = (int)$ev['timestamp'] - $activeFailures[$key];
+                $totalDowntimeSec += $duration;
+                $totalResolutionTimeSec += $duration;
+                $resolvedCount++;
+                unset($activeFailures[$key]);
+            }
+        }
+
+        $mttrSec = $resolvedCount > 0 ? round($totalResolutionTimeSec / $resolvedCount) : 0;
+
+        // 4. Save Rollup Record
+        $stmtRollup = $db->prepare("INSERT INTO daily_rollups (date_stamp, sla_average, total_incidents, total_downtime_sec, total_acks, mttr_sec) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(date_stamp) DO UPDATE SET sla_average = EXCLUDED.sla_average, total_incidents = EXCLUDED.total_incidents, total_downtime_sec = EXCLUDED.total_downtime_sec, total_acks = EXCLUDED.total_acks, mttr_sec = EXCLUDED.mttr_sec");
+        $stmtRollup->execute([$targetDate, $avgSla, $incCount, $totalDowntimeSec, $ackCount, $mttrSec]);
+
+        ncc_log("📊 Daily Summary Aggregated for {$targetDate}: SLA {$avgSla}%, Incidents: {$incCount}, Acks: {$ackCount}", "\e[32m");
+    });
 }
 
 function synthesizeAiResponse($eventType, $baselineText, $incidents, $recoveries) {
@@ -163,6 +276,7 @@ $previousActiveClients = [];
 $isFirstRun = true;
 $apiErrorLogged = false;
 $apiConsecutiveFailures = 0;
+$lastRollupDate = null;
 
 ncc_log("⚡ NEMS Central Command Daemon started. Monitoring active...", "\e[36m");
 if (!file_exists('/usr/local/share/nems/nems-ai/api.php')) {
@@ -172,62 +286,63 @@ if (!file_exists('/usr/local/share/nems/nems-ai/api.php')) {
 while (true) {
     $now = time();
 
-    // Garbage Collection & Memory Limit Safeguard
+    // Memory Guard & Garbage Collection
     gc_collect_cycles();
     if (memory_get_usage(true) > 67108864) {
         ncc_log("⚠️ Memory threshold exceeded (64MB). Restarting daemon worker cleanly...", "\e[33m");
         exit(0);
     }
 
-    // 0. Update Daemon Heartbeat Status
-    $db = getDb();
-    if ($db) {
-        try {
-            $stmtHb = $db->prepare("INSERT INTO daemon_status (id, last_heartbeat) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET last_heartbeat = EXCLUDED.last_heartbeat");
-            $stmtHb->execute([$now]);
-            $stmtHb = null;
-        } catch (Exception $e) {}
-
-        // 1. Session Connection Monitoring
-        try {
-            $activeTimeout = $now - 90;
-            $stmtSessions = $db->prepare("SELECT client_id, ip_address FROM active_sessions WHERE last_seen >= ?");
-            $stmtSessions->execute([$activeTimeout]);
-            $currentSessions = $stmtSessions->fetchAll(PDO::FETCH_ASSOC);
-            $stmtSessions = null;
-
-            $currentClientMap = [];
-            foreach ($currentSessions as $s) {
-                $currentClientMap[$s['client_id']] = $s['ip_address'];
-            }
-
-            foreach ($currentClientMap as $cid => $ip) {
-                if (!isset($previousActiveClients[$cid])) {
-                    $shortId = substr($cid, 0, 12);
-                    $totalActive = count($currentClientMap);
-                    ncc_log("🌐 CLIENT CONNECTED: Console session {$shortId} ({$ip}) | Active Consoles: {$totalActive}", "\e[34m");
-                }
-            }
-
-            foreach ($previousActiveClients as $cid => $ip) {
-                if (!isset($currentClientMap[$cid])) {
-                    $shortId = substr($cid, 0, 12);
-                    $totalActive = count($currentClientMap);
-                    ncc_log("❌ CLIENT DISCONNECTED: Console session {$shortId} timed out | Active Consoles: {$totalActive}", "\e[33m");
-                }
-            }
-
-            $previousActiveClients = $currentClientMap;
-            $db->exec("DELETE FROM active_sessions WHERE last_seen < " . ($now - 300));
-        } catch (Exception $e) {
-            ncc_log("Session update error: " . $e->getMessage(), "\e[31m");
-        }
+    // Daily 00:01 AM Rollup Execution
+    $currentLocalDate = date('Y-m-d');
+    if (date('H:i') === '00:01' && $lastRollupDate !== $currentLocalDate) {
+        $yesterday = date('Y-m-d', strtotime('-1 day'));
+        performDailyRollup($yesterday);
+        $lastRollupDate = $currentLocalDate;
     }
 
+    // 0. Update Daemon Heartbeat Status
+    executeDbWrite(function($db) use ($now) {
+        $stmtHb = $db->prepare("INSERT INTO daemon_status (id, last_heartbeat) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET last_heartbeat = EXCLUDED.last_heartbeat");
+        $stmtHb->execute([$now]);
+    });
+
+    // 1. Session Connection Monitoring
+    executeDbWrite(function($db) use ($now, &$previousActiveClients) {
+        $activeTimeout = $now - 90;
+        $stmtSessions = $db->prepare("SELECT client_id, ip_address FROM active_sessions WHERE last_seen >= ?");
+        $stmtSessions->execute([$activeTimeout]);
+        $currentSessions = $stmtSessions->fetchAll(PDO::FETCH_ASSOC);
+
+        $currentClientMap = [];
+        foreach ($currentSessions as $s) {
+            $currentClientMap[$s['client_id']] = $s['ip_address'];
+        }
+
+        foreach ($currentClientMap as $cid => $ip) {
+            if (!isset($previousActiveClients[$cid])) {
+                $shortId = substr($cid, 0, 12);
+                $totalActive = count($currentClientMap);
+                ncc_log("🌐 CLIENT CONNECTED: Console session {$shortId} ({$ip}) | Active Consoles: {$totalActive}", "\e[34m");
+            }
+        }
+
+        foreach ($previousActiveClients as $cid => $ip) {
+            if (!isset($currentClientMap[$cid])) {
+                $shortId = substr($cid, 0, 12);
+                $totalActive = count($currentClientMap);
+                ncc_log("❌ CLIENT DISCONNECTED: Console session {$shortId} timed out | Active Consoles: {$totalActive}", "\e[33m");
+            }
+        }
+
+        $previousActiveClients = $currentClientMap;
+        $db->exec("DELETE FROM active_sessions WHERE last_seen < " . ($now - 300));
+    });
+
     // 2. Poll Nagios Core Telemetry & Comments
-    $hostsData = curlFetchJson('http://127.0.0.1/nems-api/hosts?Columns=name,alias,state,address,plugin_output,last_state_change,acknowledged');
-    $svcsData = curlFetchJson('http://127.0.0.1/nems-api/services?Columns=host_name,description,state,plugin_output,perf_data,last_state_change,acknowledged');
-    $commentsData = curlFetchJson('http://127.0.0.1/nems-api/comments?Columns=host_name,service_description,author,comment,entry_type');
+    $hostsData = curlFetchJson('http://127.0.0.1/api/hosts?Columns=name,alias,state,address,plugin_output,last_state_change,acknowledged');
+    $svcsData = curlFetchJson('http://127.0.0.1/api/services?Columns=host_name,description,state,plugin_output,perf_data,last_state_change,acknowledged');
+    $commentsData = curlFetchJson('http://127.0.0.1/api/comments?Columns=host_name,service_description,author,comment,entry_type');
 
     if (!$hostsData || !$svcsData) {
         $apiConsecutiveFailures++;
@@ -260,64 +375,55 @@ while (true) {
         $totalObj = count($hosts) + count($services);
         $overallSla = $totalObj > 0 ? round((($hUp + $sOk) / $totalObj) * 100) : 100;
 
-        // 3. Log History Snapshots
-        $db = getDb();
-        if ($db) {
-            try {
-                $fiveMinBucket = floor($now / 300) * 300;
-                $thirtyMinBucket = floor($now / 1800) * 1800;
+        // 3. Log History Snapshots (Rolling Dashboard Windows)
+        executeDbWrite(function($db) use ($now, $overallSla, $hosts, $services) {
+            $fiveMinBucket = floor($now / 300) * 300;
+            $thirtyMinBucket = floor($now / 1800) * 1800;
 
-                $stmt = $db->prepare("SELECT sla_value FROM sla_snapshots WHERE bucket_time = ?");
-                $stmt->execute([$fiveMinBucket]);
-                $existingSla = $stmt->fetchColumn();
-                $stmt = null;
+            $stmt = $db->prepare("SELECT sla_value FROM sla_snapshots WHERE bucket_time = ?");
+            $stmt->execute([$fiveMinBucket]);
+            $existingSla = $stmt->fetchColumn();
 
-                if ($existingSla !== false) {
-                    $stmtUp = $db->prepare("UPDATE sla_snapshots SET sla_value = ? WHERE bucket_time = ?");
-                    $stmtUp->execute([min((int)$existingSla, $overallSla), $fiveMinBucket]);
-                    $stmtUp = null;
-                } else {
-                    $stmtIn = $db->prepare("INSERT INTO sla_snapshots (bucket_time, sla_value) VALUES (?, ?)");
-                    $stmtIn->execute([$fiveMinBucket, $overallSla]);
-                    $stmtIn = null;
-                }
-
-                foreach ($hosts as $h) {
-                    $hName = $h['name'];
-                    $hAck = (int)($h['acknowledged'] ?? 0);
-                    $hSvcs = array_values(array_filter($services, fn($s) => $s['host_name'] === $hName));
-                    $badSvcs = array_filter($hSvcs, fn($s) => (int)$s['state'] != 0);
-
-                    if ((int)$h['state'] === 0 && empty($badSvcs)) {
-                        $hState = 0;
-                    } else {
-                        $hostUnack = ((int)$h['state'] != 0 && $hAck === 0);
-                        $hasUnackSvc = false;
-                        foreach ($badSvcs as $bs) {
-                            if ((int)($bs['acknowledged'] ?? 0) === 0) {
-                                $hasUnackSvc = true;
-                                break;
-                            }
-                        }
-                        $hState = ($hostUnack || $hasUnackSvc) ? 2 : 1;
-                    }
-
-                    $stmtHu = $db->prepare("INSERT INTO host_snapshots (bucket_time, host_name, state_code) VALUES (?, ?, ?) ON CONFLICT(bucket_time, host_name) DO UPDATE SET state_code = EXCLUDED.state_code");
-                    $stmtHu->execute([$thirtyMinBucket, $hName, $hState]);
-                    $stmtHu = null;
-                }
-
-                // Database Cleanup
-                $pruneTime = $now - 86400;
-                $db->exec("DELETE FROM sla_snapshots WHERE bucket_time < {$pruneTime}");
-                $db->exec("DELETE FROM host_snapshots WHERE bucket_time < {$pruneTime}");
-                $db->exec("DELETE FROM notification_feed WHERE timestamp < {$pruneTime}");
-            } catch (Exception $e) {
-                ncc_log("Snapshot logging error: " . $e->getMessage(), "\e[31m");
+            if ($existingSla !== false) {
+                $stmtUp = $db->prepare("UPDATE sla_snapshots SET sla_value = ? WHERE bucket_time = ?");
+                $stmtUp->execute([min((int)$existingSla, $overallSla), $fiveMinBucket]);
+            } else {
+                $stmtIn = $db->prepare("INSERT INTO sla_snapshots (bucket_time, sla_value) VALUES (?, ?)");
+                $stmtIn->execute([$fiveMinBucket, $overallSla]);
             }
-        }
 
-        // 4. Detect State Changes & Acknowledgements
+            foreach ($hosts as $h) {
+                $hName = $h['name'];
+                $hAck = (int)($h['acknowledged'] ?? 0);
+                $hSvcs = array_values(array_filter($services, fn($s) => $s['host_name'] === $hName));
+                $badSvcs = array_filter($hSvcs, fn($s) => (int)$s['state'] != 0);
+
+                if ((int)$h['state'] === 0 && empty($badSvcs)) {
+                    $hState = 0;
+                } else {
+                    $hostUnack = ((int)$h['state'] != 0 && $hAck === 0);
+                    $hasUnackSvc = false;
+                    foreach ($badSvcs as $bs) {
+                        if ((int)($bs['acknowledged'] ?? 0) === 0) {
+                            $hasUnackSvc = true;
+                            break;
+                        }
+                    }
+                    $hState = ($hostUnack || $hasUnackSvc) ? 2 : 1;
+                }
+
+                $stmtHu = $db->prepare("INSERT INTO host_snapshots (bucket_time, host_name, state_code) VALUES (?, ?, ?) ON CONFLICT(bucket_time, host_name) DO UPDATE SET state_code = EXCLUDED.state_code");
+                $stmtHu->execute([$thirtyMinBucket, $hName, $hState]);
+            }
+
+            // Clean 24-hour window for rolling SLA/Host gauges
+            $pruneTime = $now - 86400;
+            $db->exec("DELETE FROM sla_snapshots WHERE bucket_time < {$pruneTime}");
+            $db->exec("DELETE FROM host_snapshots WHERE bucket_time < {$pruneTime}");
+            $db->exec("DELETE FROM notification_feed WHERE timestamp < {$pruneTime}");
+        });
+
+        // 4. Detect State Changes, Log Permanent Events & Trigger Alerts
         if (!$isFirstRun) {
             $newIncidents = [];
             $newRecoveries = [];
@@ -331,13 +437,16 @@ while (true) {
 
                 if ($prev === 0 && $h['state'] !== 0) {
                     $newIncidents[] = ['host' => $h['name'], 'alias' => $h['alias'], 'checkName' => 'HOST DOWN', 'stateCode' => $h['state'], 'msg' => $h['plugin_output']];
+                    logLedgerEvent('INCIDENT', $h['name'], 'HOST DOWN', $h['state'], $h['plugin_output']);
                 } elseif ($prev !== 0 && $h['state'] === 0) {
                     $newRecoveries[] = ['host' => $h['name'], 'alias' => $h['alias'], 'checkName' => 'HOST DOWN', 'msg' => $h['plugin_output']];
+                    logLedgerEvent('RECOVERY', $h['name'], 'HOST DOWN', 0, $h['plugin_output']);
                 }
 
                 if ($prevAck === 0 && $currAck === 1 && $h['state'] !== 0) {
                     $cm = $commentMap[$key] ?? ['author' => 'Operator', 'memo' => ''];
                     $newAcks[] = ['target' => $h['alias'] ?? $h['name'], 'checkName' => 'Host', 'author' => $cm['author'], 'memo' => $cm['memo']];
+                    logLedgerEvent('ACK', $h['name'], 'HOST DOWN', $h['state'], $h['plugin_output'], $cm['author'], $cm['memo']);
                 }
 
                 $previousStates[$key] = (int)$h['state'];
@@ -353,22 +462,25 @@ while (true) {
                 if ($prev === 0 && $s['state'] !== 0) {
                     $parentHost = array_values(array_filter($hosts, fn($h) => $h['name'] === $s['host_name']))[0] ?? null;
                     $newIncidents[] = ['host' => $s['host_name'], 'alias' => $parentHost['alias'] ?? $s['host_name'], 'checkName' => $s['description'], 'stateCode' => $s['state'], 'msg' => $s['plugin_output']];
+                    logLedgerEvent('INCIDENT', $s['host_name'], $s['description'], $s['state'], $s['plugin_output']);
                 } elseif ($prev !== 0 && $s['state'] === 0) {
                     $parentHost = array_values(array_filter($hosts, fn($h) => $h['name'] === $s['host_name']))[0] ?? null;
                     $newRecoveries[] = ['host' => $s['host_name'], 'alias' => $parentHost['alias'] ?? $s['host_name'], 'checkName' => $s['description'], 'msg' => $s['plugin_output']];
+                    logLedgerEvent('RECOVERY', $s['host_name'], $s['description'], 0, $s['plugin_output']);
                 }
 
                 if ($prevAck === 0 && $currAck === 1 && $s['state'] !== 0) {
                     $parentHost = array_values(array_filter($hosts, fn($h) => $h['name'] === $s['host_name']))[0] ?? null;
                     $cm = $commentMap[$key] ?? ['author' => 'Operator', 'memo' => ''];
                     $newAcks[] = ['target' => $parentHost['alias'] ?? $s['host_name'], 'checkName' => $s['description'], 'author' => $cm['author'], 'memo' => $cm['memo']];
+                    logLedgerEvent('ACK', $s['host_name'], $s['description'], $s['state'], $s['plugin_output'], $cm['author'], $cm['memo']);
                 }
 
                 $previousStates[$key] = (int)$s['state'];
                 $previousAckStates[$key] = $currAck;
             }
 
-            // Process New Acknowledgements with explicit Check Names
+            // Process New Acknowledgements
             foreach ($newAcks as $ackItem) {
                 $checkTitle = ($ackItem['checkName'] === 'Host') ? "Host" : "Service {$ackItem['checkName']}";
                 $ackText = "{$checkTitle} on {$ackItem['target']} acknowledged by {$ackItem['author']}.";
@@ -431,7 +543,7 @@ while (true) {
                 $previousAckStates["SVC_" . $s['host_name'] . "_" . $s['description']] = (int)($s['acknowledged'] ?? 0);
             }
 
-            ncc_log("Initial baseline recorded for " . count($hosts) . " host nodes. Monitoring active.", "\e[36m");
+            ncc_log("Initial baseline recorded for " . count($hosts) . " host nodes. Permanent event logging enabled.", "\e[36m");
             $isFirstRun = false;
         }
     }

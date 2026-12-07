@@ -10,17 +10,18 @@ case "$1" in
         chown -R www-data:www-data /usr/local/share/nems/ncc
         chmod 0775 /usr/local/share/nems/ncc
 
-        if [ -f /usr/local/share/nems/ncc/ncc_history.db ]; then
-            chown www-data:www-data /usr/local/share/nems/ncc/ncc_history.db
-            chmod 0664 /usr/local/share/nems/ncc/ncc_history.db
-        fi
-
         # Reload systemd and start service
         if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
             systemctl daemon-reload || true
             systemctl enable nems-ncc.service || true
             systemctl restart nems-ncc.service || true
         fi
+
+        # Run Database Initialization & Repair Tool
+        if [ -x /usr/local/bin/nems-db-init ]; then
+            /usr/local/bin/nems-db-init
+        fi
+
         ;;
 
     abort-upgrade|abort-remove|abort-deconfigure)
